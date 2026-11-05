@@ -366,3 +366,55 @@ def test_h3_first_chunk_is_56_frames():
     # 後続チャンク(5.8s 目標)は従来どおり
     assert h3_num_frames(5.8, min_seconds=2.33) == 141
 
+
+
+def test_failed_chunk_is_skipped_and_the_turn_continues(tmp_path, monkeypatch):
+    # 2026-11-04: 読み込み直後に最初のチャンクの映像が失敗すると、残りが audio_ready のまま
+    # 置き去りになり再生が詰まった。1 チャンクの失敗はそのチャンクだけ failed にして続け、
+    # 全滅のときだけターンを failed にする。
+    orchestrator, gateway, session, folder, character, _ = _h3_orchestrator(tmp_path, monkeypatch)
+    cv2.imwrite(str(folder / "character-h3-canvas.png"),
+                np.full((608, 352, 3), 90, np.uint8))
+    session.character_prepared = True
+
+    async def fake_ready(session_, gateway_):
+        return None
+
+    async def fake_lease(lease_id=None, **kwargs):
+        return "lease1"
+
+    async def fake_release(lease_id):
+        return None
+
+    async def fake_submit(body):
+        fake_submit.n = getattr(fake_submit, "n", 0) + 1
+        return f"job{fake_submit.n}"
+
+    async def fake_wait(job_id):
+        if job_id == "job1":
+            raise RuntimeError("backend still loading")  # 最初のチャンクだけ失敗
+        return {"result": {"video_url": "/x.mp4", "duration_s": 73 / 24}}
+
+    async def fake_tts(url, voice, text):
+        import io
+        import wave as wave_mod
+        buf = io.BytesIO()
+        with wave_mod.open(buf, "wb") as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(24000)
+            w.writeframes(b"\x00\x00" * 24000)  # 1 秒の無音
+        return buf.getvalue(), 1.0  # synthesize_sentence と同じ (bytes, 秒)
+
+    monkeypatch.setattr(orchestrator, "_ensure_h3_ready", fake_ready)
+    monkeypatch.setattr(gateway, "acquire_lease", fake_lease)
+    monkeypatch.setattr(gateway, "release_lease", fake_release)
+    monkeypatch.setattr(gateway, "submit", fake_submit)
+    monkeypatch.setattr(gateway, "wait", fake_wait)
+    monkeypatch.setattr(gateway, "is_busy_failure", staticmethod(lambda exc: False))
+    import app.orchestrator as om
+    monkeypatch.setattr(om, "synthesize_sentence", fake_tts)
+    asyncio.run(orchestrator._run_chat(session, character, narration_text="一文目です。二文目です。"))
+    statuses = [c.status for c in session.chunks]
+    assert "failed" in statuses[:1] and "playable" in statuses  # 1 つ目は失敗、以降は再生できる
+    assert session.status == "completed"

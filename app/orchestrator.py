@@ -1051,6 +1051,12 @@ class Orchestrator:
             first_video_of_turn = True
             finishers: list[asyncio.Task] = []
             previous_done: float | None = None
+            # このターンで映像まで処理したチャンク。1 チャンクの失敗ではターンを止めず、
+            # そのチャンクだけ failed にして次へ進む(2026-11-04: 読み込み直後の最初の
+            # チャンクが失敗すると、残りが audio_ready のまま置き去りになり再生が詰まった)。
+            # 全チャンクが失敗したときだけ、従来どおりターン全体を failed にする。
+            processed: list[Chunk] = []
+            video_failures: list[Exception] = []
 
             async def finish(chunk: Chunk, job_id: str, started_at: float,
                              needs_mux: bool, body: dict | None = None) -> None:
@@ -1078,9 +1084,13 @@ class Orchestrator:
                         # H3 already muxed the conditioning audio (waveform corr. 0.997).
                         raw.replace(output)
                 except Exception as exc:
+                    # このチャンクだけ失敗にして続ける(画面側は failed を飛ばして次を再生する)
                     chunk.status, chunk.error = "failed", str(exc)
+                    video_failures.append(exc)
                     self.save(session)
-                    raise
+                    logger.warning("chunk %d の映像生成に失敗(このチャンクを飛ばして続けます): %s",
+                                   chunk.index, exc)
+                    return
                 chunk.video_url = f"/api/sessions/{session.id}/chunks/{chunk.index}/video"
                 chunk.generation_seconds = round(done_at - started_at, 3)
                 chunk.status = "playable"
@@ -1115,6 +1125,7 @@ class Orchestrator:
                     chunk = await next_chunk()
                     if chunk is None or session.cancelled:
                         break
+                    processed.append(chunk)
                     chunk.status = "video_generating"
                     chunk.video_started_at = time()
                     session.status = SessionStatus.GENERATING
@@ -1145,6 +1156,8 @@ class Orchestrator:
                     finishers.append(asyncio.create_task(
                         finish(chunk, job_id, time(), needs_mux, body)))
                 await asyncio.gather(*finishers)
+                if processed and all(item.status == "failed" for item in processed):
+                    raise video_failures[0]  # 全滅はターンの失敗(従来どおり)
             finally:
                 for item in finishers:
                     if not item.done():

@@ -853,6 +853,7 @@ function processSession(session) {
   // 旧セッション宛の遅延イベントを丸ごと破棄(absorbIdlePool と同じ理由)。
   if (!session || (session.id && sessionId && session.id !== sessionId)) return;
   latestSession = session;
+  skipUnplayable(session);
   absorbIdlePool(session);
   statusLabel.textContent = t(session.status);
   if (session.error) statusLabel.textContent += `: ${session.error}`;
@@ -942,6 +943,24 @@ function advanceAfterSpeech(chunks) {
   }
 }
 
+function skipUnplayable(session) {
+  // 再生の先頭(nextIndex)に来た、もう再生可能にならないチャンクを飛ばす。
+  // failed は常に飛ばす。ターンが動いていないのに(completed / failed / cancelled)
+  // 途中の状態で止まっているチャンク(中断で置き去りの audio_ready 等)も、
+  // 先に playable なチャンクがあるときだけ飛ばす(2026-11-04: 最初のチャンクの失敗で詰まった)。
+  if (!session) return;
+  const chunks = session.chunks || [];
+  const turnActive = ["chatting", "synthesizing", "generating"].includes(session.status);
+  for (;;) {
+    const cur = chunks.find(item => item.index === nextIndex);
+    if (!cur) return;
+    if (["playable", "completed", "played"].includes(cur.status)) return;
+    if (cur.status !== "failed"
+        && (turnActive || !chunks.some(item => item.index > nextIndex && item.status === "playable"))) return;
+    nextIndex += 1;
+  }
+}
+
 function loadPlayer(player, chunk) {
   const url = `${chunk.video_url}?t=${chunk.video_ready_at || Date.now()}`;
   if (player.dataset.chunkIndex !== String(chunk.index)) {
@@ -952,6 +971,7 @@ function loadPlayer(player, chunk) {
 }
 
 function playNext(chunks) {
+  skipUnplayable(latestSession);
   const chunk = chunks.find(item => item.index === nextIndex && item.status === "playable");
   if (!chunk) return;
   let targetPlayer = activePlayer;
