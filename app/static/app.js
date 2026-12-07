@@ -927,6 +927,9 @@ function advanceAfterSpeech(chunks) {
   const current = chunks.find(item => item.index === playingIndex);
   const player = players[activePlayer];
   if (!current?.speech_duration || player.currentTime < current.speech_duration) return;
+  // 末尾を待機の端点画像に固定したチャンク(pinned_end)は、発話の切れ目で止めずに最後の固定コマまで流す
+  // (ended で次へ)。ここで止めると固定した末尾が表示されず、次のチャンク・待機との継ぎ目が飛ぶ(2026-12-07)。
+  if (current.pinned_end && !player.ended) return;
 
   // LTX clips have a fixed duration and short utterances are padded with silence.
   // Stop at the real audio boundary even when the next clip is not ready. The

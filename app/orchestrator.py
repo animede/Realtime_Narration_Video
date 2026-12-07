@@ -464,6 +464,17 @@ class Orchestrator:
         cv2.imwrite(str(target), cv2.resize(merged, (width, height), interpolation=cv2.INTER_AREA))
         return target
 
+    def _h3_idle_endpoint(self, session: NarrationSession, folder: Path, character: Path) -> Path:
+        """待機ループ(fl2va)の端点画像。発話チャンクの先頭コマ固定(H3_FIRST_FRAME_PIN)にも同じ画像を使う。"""
+        width, height = h3_profile_size(session.video_profile)
+        closed_anchor = folder / H3_IDLE_ANCHOR_NAME
+        if self.settings.h3_closed_idle_anchor and closed_anchor.is_file():
+            # 閉口アンカー(キャンバス寸法そのもの、生成時に assert 済み)。opt-in:
+            # 生成フレーム由来のため画質がやや荒く、既定は元画像の切り出しを使う
+            # (ユーザー判定 2026-10-07)。唇が開いた画像のキャラ向けの選択肢。
+            return closed_anchor
+        return cover_crop(character, folder / "character-h3-canvas.png", width, height)
+
     async def _build_idle_loop_h3(self, session: NarrationSession, gateway: GatewayClient,
                                   folder: Path, character: Path, target: Path,
                                   base_seed: int) -> Path:
@@ -478,14 +489,7 @@ class Orchestrator:
             return await self._build_idle_silent_ref2va(
                 session, gateway, folder, character, target, base_seed)
         width, height = h3_profile_size(session.video_profile)
-        closed_anchor = folder / H3_IDLE_ANCHOR_NAME
-        if self.settings.h3_closed_idle_anchor and closed_anchor.is_file():
-            # 閉口アンカー(キャンバス寸法そのもの、生成時に assert 済み)。opt-in:
-            # 生成フレーム由来のため画質がやや荒く、既定は元画像の切り出しを使う
-            # (ユーザー判定 2026-10-07)。唇が開いた画像のキャラ向けの選択肢。
-            fitted = closed_anchor
-        else:
-            fitted = cover_crop(character, folder / "character-h3-canvas.png", width, height)
+        fitted = self._h3_idle_endpoint(session, folder, character)
         image_id = await gateway.upload(fitted)
         result = await gateway.generate_blocking(
             gateway.idle_body(image_id=image_id, width=width, height=height, seed=base_seed))
@@ -669,6 +673,17 @@ class Orchestrator:
         session.engine_prewarm_seconds = round(time() - started, 3)
         return target
 
+    async def _h3_pin_ids(self, session: NarrationSession, gateway: GatewayClient, folder: Path,
+                          character: Path) -> tuple[str | None, str | None]:
+        """発話チャンクの先頭 / 末尾固定に使う端点画像のアセット id(設定と待機方式で決まる。使わない側は None)。"""
+        idle_mode = getattr(session, "h3_idle_mode", "fl2va")
+        first = self.settings.h3_first_frame_pin or self.settings.h3_pin_all_chunks
+        last = self.settings.h3_last_frame_pin or self.settings.h3_pin_all_chunks
+        if not (first or last) or idle_mode != "fl2va":
+            return None, None
+        endpoint_id = await gateway.upload(self._h3_idle_endpoint(session, folder, character))
+        return (endpoint_id if first else None), (endpoint_id if last else None)
+
     def start_h3_warmup(self, session: NarrationSession) -> None:
         """Warm the ref2va stack in the background (プラン §5b step 3). No-op for LTX."""
         if not self._is_h3(session):
@@ -696,10 +711,15 @@ class Orchestrator:
             silence.write_bytes(silent_wav(seconds))
             anchor_id, audio_id = await asyncio.gather(
                 gateway.upload(anchor), gateway.upload(silence))
+            # 先頭・末尾固定を会話と同じ条件で付け、端点画像の符号化(末尾固定の静止 22 コマは一時 7〜9.5GiB、
+            # 32GB 機では transformer 退避込みで ~12s)をキャラクター読み込み時に済ませる(15.40)。符号化結果は
+            # バックエンドが端点画像ごとに保存するので、会話の最初のターンが遅れない。生成内容は変わらない。
+            first_id, last_id = await self._h3_pin_ids(session, gateway, folder, self._character_image(session))
             await gateway.generate_blocking(gateway.chunk_body(
                 anchor_id=anchor_id, audio_id=audio_id,
                 prompt=self._prompt_h3("", session.concept, "low", "", ""),
-                width=width, height=height, seconds=seconds, seed=session.video_seed))
+                width=width, height=height, seconds=seconds, seed=session.video_seed,
+                first_frame_id=first_id, last_frame_id=last_id))
             session.engine_prewarm_seconds = round(time() - started, 3)
             self.save(session)
         except Exception as exc:  # noqa: BLE001 - warm-up must never break a session
@@ -1125,6 +1145,10 @@ class Orchestrator:
                 turn_ref = crop_to_aspect(turn_anchor, folder / "turn-anchor-h3.png", width, height)
                 turn_ref = self._soften_h3_reference(session, turn_ref, folder)
                 turn_anchor_id = await gateway.upload(turn_ref)
+            # 先頭コマ固定(H3_FIRST_FRAME_PIN、2026-12-07): ターン最初のチャンクの先頭コマを待機ループの端点画像に
+            # 固定し、待機→発話の切り替えの継ぎ目を消す(development-notes 15.28)。待機が fl2va のときだけ。
+            pin_all = self.settings.h3_pin_all_chunks
+            first_frame_id, last_frame_id = await self._h3_pin_ids(session, gateway, folder, character)
             first_video_of_turn = True
             finishers: list[asyncio.Task] = []
             previous_done: float | None = None
@@ -1226,7 +1250,10 @@ class Orchestrator:
                             chunk.text if self.settings.h3_prompt_spoken_text else "",
                             session.concept, session.action_level,
                             session.video_instruction, turn_video_instruction),
-                        width=chunk_w, height=chunk_h, seconds=clip_seconds, seed=seed, steps=steps)
+                        width=chunk_w, height=chunk_h, seconds=clip_seconds, seed=seed, steps=steps,
+                        first_frame_id=first_frame_id if (first_video_of_turn or pin_all) else None,
+                        last_frame_id=last_frame_id if (chunk.turn_final or pin_all) else None)
+                    chunk.pinned_end = "last_frame_index" in body["extra"]
                     # Returns once the backend really started this job (投入規律, プラン §4-1).
                     job_id = await gateway.submit(body)
                     first_video_of_turn = False

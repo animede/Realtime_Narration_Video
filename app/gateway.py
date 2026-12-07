@@ -556,9 +556,14 @@ class H3GatewayClient(GatewayClient):
         return body
 
     def chunk_body(self, *, anchor_id: str, audio_id: str, prompt: str, width: int,
-                   height: int, seconds: float, seed: int, steps: int = H3_STEPS) -> dict:
-        """Speaking chunk: ref2va, references = [anchor image, chunk wav] in this order."""
-        return {
+                   height: int, seconds: float, seed: int, steps: int = H3_STEPS,
+                   first_frame_id: str | None = None, last_frame_id: str | None = None) -> dict:
+        """Speaking chunk: ref2va, references = [anchor image, chunk wav] in this order.
+
+        first_frame_id / last_frame_id: 先頭 / 末尾コマをこの画像に固定する(gateway の extra.first_frame_index /
+        last_frame_index、2026-12-07)。
+        """
+        body = {
             "backend": "h3", "mode": "ref2v",
             "params": {"prompt": prompt, "width": width, "height": height,
                        "seconds": seconds, "steps": steps, "seed": seed},
@@ -567,6 +572,19 @@ class H3GatewayClient(GatewayClient):
             "asset_ids": [anchor_id, audio_id],
             "auto_load": False,
         }
+        return self._add_frame_pins(body, first_frame_id, last_frame_id, first_index=2)
+
+    @staticmethod
+    def _add_frame_pins(body: dict, first_frame_id: str | None, last_frame_id: str | None,
+                        first_index: int) -> dict:
+        """先頭 / 末尾コマ固定の画像を asset_ids の first_index 番目以降に足し、extra に番号を書く。"""
+        for key, image_id in (("first_frame_index", first_frame_id), ("last_frame_index", last_frame_id)):
+            if image_id is None:
+                continue
+            if image_id not in body["asset_ids"][first_index:]:
+                body["asset_ids"].append(image_id)
+            body["extra"][key] = body["asset_ids"].index(image_id, first_index)
+        return body
 
     def closed_anchor_body(self, *, anchor_id: str, audio_id: str, width: int, height: int,
                            seed: int) -> dict:

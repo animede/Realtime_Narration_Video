@@ -52,6 +52,14 @@ class Settings:
     # 2026-12-06: ref2va 参照の人物をこの比率に縮めて周囲を余白で埋める(1.0 で無効)。4 step 用 turbo LoRA の
     # 顔へ寄る傾向を打ち消す(development-notes 15.20)。8 step 用 LoRA の運用では 1.0 のままでよい。
     h3_reference_margin: float = float(os.getenv("H3_REFERENCE_MARGIN", "1.0"))
+    # 2026-12-07: ターン最初の発話チャンクの先頭コマを待機ループの端点画像に固定する(待機→発話の継ぎ目対策、
+    # development-notes 15.28)。gateway / backend 側の first_frame 対応が要るので既定は OFF。
+    h3_first_frame_pin: bool = os.getenv("H3_FIRST_FRAME_PIN", "0") == "1"
+    # 同じくターン最後の発話チャンクの末尾コマを待機ループの端点画像に固定する(発話→待機の継ぎ目対策、
+    # development-notes 15.30)。チャンクの turn_final は通常生成前に確定する(間に合わなければ固定なし)。
+    h3_last_frame_pin: bool = os.getenv("H3_LAST_FRAME_PIN", "0") == "1"
+    # 全発話チャンクの先頭・末尾を待機の端点画像に固定し、チャンク間の表情・姿勢の飛びを消す(15.35)。文ごとに中立へ戻る。
+    h3_pin_all_chunks: bool = os.getenv("H3_PIN_ALL_CHUNKS", "0") == "1"
     h3_target_chunk_seconds: float = float(os.getenv("H3_TARGET_CHUNK_SECONDS", "5.8"))
 
 

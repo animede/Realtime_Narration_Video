@@ -23,6 +23,9 @@ class Chunk(BaseModel):
     index: int
     text: str
     turn_final: bool = False
+    # 末尾コマを待機の端点画像に固定したチャンク(H3_LAST_FRAME_PIN / H3_PIN_ALL_CHUNKS)。画面側は発話の切れ目で
+    # 止めずに動画の最後(固定した端点のコマ)まで流す(2026-12-07)。
+    pinned_end: bool = False
     status: str = "queued"
     duration: float | None = None
     speech_duration: float | None = None
