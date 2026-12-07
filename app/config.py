@@ -63,6 +63,11 @@ class Settings:
     h3_idle_pin: bool = os.getenv("H3_IDLE_PIN", "0") == "1"
     # 全発話チャンクの先頭・末尾を待機の端点画像に固定し、チャンク間の表情・姿勢の飛びを消す(15.35)。文ごとに中立へ戻る。
     h3_pin_all_chunks: bool = os.getenv("H3_PIN_ALL_CHUNKS", "0") == "1"
+    # 発話クリップの最大長(秒)。32GB 機では Sol の固定長(52 潜在 = 7.29s)を超えると fp32 本体を一時的に GPU へ戻す
+    # 経路(+6.5GB)に入り OOM になりうるので 7.29 に抑える(15.38)。超えた分の音声は従来の needs_mux 経路で載せる。
+    h3_max_clip_seconds: float = float(os.getenv("H3_MAX_CLIP_SECONDS", "15.0"))
+    # backend へ渡す追加の環境変数("K=V,K=V"。例 "H3_VRAM_LIMIT_GB=30" で 5090 相当の上限を模擬、15.38)。
+    h3_backend_overrides: str = os.getenv("H3_BACKEND_OVERRIDES", "").strip()
     # 固定付き ref2va 待機に掛ける時間方向のノイズ除去(ffmpeg の -vf。例 "hqdn3d=0:0:8:8"、空で無効)。15.32。
     h3_idle_denoise: str = os.getenv("H3_IDLE_DENOISE", "").strip()
     # 発話チャンクに掛ける弱い時間方向のノイズ除去(例 "hqdn3d=0:0:4:4"、空で無効)。待機の NR との質感差を詰める。15.33。

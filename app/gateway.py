@@ -779,11 +779,13 @@ class H3GatewayClient(GatewayClient):
 def make_gateway(engine: str, settings) -> GatewayClient:
     """Engine factory. ltx25 returns exactly the pre-existing client."""
     if normalize_engine(engine) == "h3":
+        overrides = dict(item.split("=", 1) for item in settings.h3_backend_overrides.split(",") if "=" in item)
         return H3GatewayClient(settings.gateway_url, settings.h3_gateway_preset,
                                settings.poll_interval, gpus=settings.h3_gpus,
                                # クリップ下限 = 初回チャンク長(56f=2.33s 化に追従。
                                # load_body が H3_MIN_SECONDS として backend へ渡す)。
-                               min_seconds=settings.h3_first_chunk_seconds)
+                               min_seconds=settings.h3_first_chunk_seconds,
+                               extra_overrides={k.strip(): v.strip() for k, v in overrides.items()})
     return GatewayClient(settings.gateway_url, settings.gateway_preset, settings.poll_interval)
 
 

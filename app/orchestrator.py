@@ -21,6 +21,8 @@ from .gateway import (
 # (character-neutral.png)とは別物で、無音 ref2va の t=1.0s フレーム(prepare_character
 # で生成。プリセットに含まれ、復元時は再生成しない)。
 H3_IDLE_ANCHOR_NAME = "character-idle-anchor.png"
+# 発話チャンクが 409(別の生成が進行中)で失敗したときに再投入を続ける時間(秒)。
+H3_BUSY_RETRY_SECONDS = 20.0
 from .llm import StreamingChatClient, pop_speakable
 from .models import ChatMessage, Chunk, NarrationSession, SessionStatus
 from .muxer import mux_original_audio
@@ -1178,15 +1180,22 @@ class Orchestrator:
                              needs_mux: bool, body: dict | None = None) -> None:
                 nonlocal previous_done
                 try:
-                    try:
-                        result = await gateway.wait(job_id)
-                    except GatewayError as exc:
-                        # 受理(202)後にバックエンド 409 で failed になるレース(別セッションの
-                        # 待機補充との衝突)。1 回だけ再投入する(gateway.py の is_busy_failure 参照)。
-                        if body is None or not gateway.is_busy_failure(exc):
-                            raise
-                        job_id = await gateway.submit(body)
-                        result = await gateway.wait(job_id)
+                    # 受理(202)後にバックエンド 409 で failed になるレース(別セッションの待機補充との衝突)。
+                    # 待機生成は会話開始時に中断されるが、デコード・書き出し中だと止まるまで数秒かかり、1 回の
+                    # 再投入では間に合わずチャンクが飛んでいた(2026-12-07)。期限まで間隔を置いて再投入する
+                    # (gateway.py の is_busy_failure 参照)。
+                    retry_deadline = time() + H3_BUSY_RETRY_SECONDS
+                    while True:
+                        try:
+                            result = await gateway.wait(job_id)
+                            break
+                        except GatewayError as exc:
+                            if (body is None or not gateway.is_busy_failure(exc) or time() >= retry_deadline
+                                    or session.cancelled):
+                                raise
+                            logger.info("chunk %d: backend busy (409) -- resubmitting", chunk.index)
+                            await asyncio.sleep(0.3)
+                            job_id = await gateway.submit(body)
                     done_at = time()
                     raw = folder / f"chunk-{chunk.index:03}-raw.mp4"
                     await gateway.download(result["result"]["video_url"], raw)
@@ -1255,7 +1264,8 @@ class Orchestrator:
                     if first_video_of_turn and turn_anchor_id is not None:
                         reference_id = turn_anchor_id
                     audio_id = await gateway.upload(folder / f"chunk-{chunk.index:03}-condition.wav")
-                    clip_seconds = h3_clip_seconds(min(chunk.duration or 0.0, 15.0), h3_min_seconds)
+                    clip_seconds = h3_clip_seconds(min(chunk.duration or 0.0, 15.0, self.settings.h3_max_clip_seconds),
+                                                   h3_min_seconds)
                     chunk.generated_profile = session.video_profile
                     chunk.generated_steps = steps
                     chunk.generated_seed = seed
