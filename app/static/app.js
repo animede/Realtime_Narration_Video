@@ -973,6 +973,8 @@ function loadPlayer(player, chunk) {
   }
 }
 
+let switchSwapMs = null;  // 直近のチャンク切替で、新プレーヤの先頭コマが表示に回るまでの時間(診断用)
+
 function playNext(chunks) {
   skipUnplayable(latestSession);
   const chunk = chunks.find(item => item.index === nextIndex && item.status === "playable");
@@ -980,14 +982,38 @@ function playNext(chunks) {
   let targetPlayer = activePlayer;
   if (preloadedIndex === chunk.index) targetPlayer = 1 - activePlayer;
   const player = players[targetPlayer];
+  const previous = players[activePlayer];
   loadPlayer(player, chunk);
-  players[activePlayer].classList.remove("active");
-  player.classList.add("active");
+  if (player !== previous && "requestVideoFrameCallback" in player) {
+    // チャンク間の切替で 1 コマだけ乱れが出る対策(2026-12-07): 表示を切り替えた瞬間に新しいプレーヤの
+    // 先頭コマがまだ合成に渡っていないと、その 1 回の画面更新だけ下地(黒)や古いコマが見える。
+    // 新プレーヤを旧プレーヤの下で再生開始し、先頭コマが実際に表示に回った時点で旧プレーヤを外す。
+    player.classList.add("active");
+    player.style.zIndex = "0";
+    let swapped = false;
+    const swap = () => {
+      if (swapped) return;
+      swapped = true;
+      player.style.zIndex = "";
+      if (players[activePlayer] === player) previous.classList.remove("active");
+      switchSwapMs = performance.now() - swapStartedAt;
+      console.debug(`[chunk switch] first frame presented after ${switchSwapMs.toFixed(1)} ms`);
+    };
+    const swapStartedAt = performance.now();
+    player.requestVideoFrameCallback(() => swap());
+    setTimeout(swap, 250);  // コールバックが来ない環境では従来どおり切り替える
+  } else {
+    previous.classList.remove("active");
+    player.classList.add("active");
+  }
   activePlayer = targetPlayer;
   preloadedIndex = null;
   playingIndex = chunk.index;
   caption.textContent = chunk.text;
-  player.play().catch(() => { statusLabel.textContent = t("playRequired"); });
+  // 操作部(controls)は普段は付けない: 一時停止中のプレーヤが切替の瞬間に見えると、ブラウザが中央に再生の三角を
+  // 一瞬出す(player-a だけ controls 付きだったため、a が絡む切替でだけ出ていた、2026-12-07)。自動再生が拒否
+  // されたときだけ付けて、押して再生が始まったら外す。
+  player.play().catch(() => { player.controls = true; statusLabel.textContent = t("playRequired"); });
   preloadFollowing(chunks);
 }
 
@@ -1023,6 +1049,7 @@ players.forEach(player => player.addEventListener("timeupdate", () => {
 }));
 
 players.forEach(player => player.addEventListener("playing", () => {
+  player.controls = false;
   if (player === players[activePlayer]) {
     hideIdleStage();
   }
