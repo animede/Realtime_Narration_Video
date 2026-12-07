@@ -593,10 +593,18 @@ class Orchestrator:
         def fits(scale: float | None) -> bool:
             return scale is not None and abs(scale - 1.0) <= self._H3_IDLE_SCALE_TOL
 
+        pins: dict = {}
+        if self.settings.h3_idle_pin:
+            # 先頭・末尾を待機の端点画像に固定してループを閉じる(15.31)。口は無音 wav の vocal_lock で閉じる。
+            endpoint_id = await gateway.upload(self._h3_idle_endpoint(session, folder, character))
+            silence = folder / "character-idle-silence.wav"
+            silence.write_bytes(silent_wav(H3_IDLE_SECONDS))
+            pins = {"audio_id": await gateway.upload(silence),
+                    "first_frame_id": endpoint_id, "last_frame_id": endpoint_id}
         for attempt in range(2):
             result = await gateway.generate_blocking(gateway.silent_idle_body(
                 anchor_id=anchor_id, width=width, height=height,
-                seed=base_seed + attempt * 7919))
+                seed=base_seed + attempt * 7919, **pins))
             await gateway.download(result["result"]["video_url"], candidate)
             got_frame = await asyncio.to_thread(self._save_first_frame, candidate, frame_png)
             if not got_frame:
@@ -628,8 +636,15 @@ class Orchestrator:
         if session.camera_lock_enabled:
             locked = folder / "character-idle-locked.mp4"
             await asyncio.to_thread(self._lock_camera, candidate, locked)
-            locked.replace(target)
+            locked.replace(candidate)
+        if pins:
+            # 末尾 5 コマ(固定した末尾ブロック)は端点画像の静止。全部削ると端点へ移る途中のコマが最後に残り
+            # ループ点が飛ぶ(20〜27dB)ので、静止コマを 1 つだけ残して 4 コマ削る(先頭コマが同じ端点画像)。
+            clip_seconds = float(result["result"].get("duration_s") or H3_IDLE_SECONDS)
+            await self._make_seamless_loop(candidate, target, duration_seconds=clip_seconds - 4.0 / 24.0, slowdown=1.0)
             candidate.unlink(missing_ok=True)
+            if self.settings.h3_idle_denoise:
+                await self._denoise_loop(target, self.settings.h3_idle_denoise)
         else:
             candidate.replace(target)
         return target
@@ -679,7 +694,7 @@ class Orchestrator:
         idle_mode = getattr(session, "h3_idle_mode", "fl2va")
         first = self.settings.h3_first_frame_pin or self.settings.h3_pin_all_chunks
         last = self.settings.h3_last_frame_pin or self.settings.h3_pin_all_chunks
-        if not (first or last) or idle_mode != "fl2va":
+        if not (first or last) or not (idle_mode == "fl2va" or (idle_mode == "silent_ref2va" and self.settings.h3_idle_pin)):
             return None, None
         endpoint_id = await gateway.upload(self._h3_idle_endpoint(session, folder, character))
         return (endpoint_id if first else None), (endpoint_id if last else None)
@@ -1175,6 +1190,8 @@ class Orchestrator:
                     done_at = time()
                     raw = folder / f"chunk-{chunk.index:03}-raw.mp4"
                     await gateway.download(result["result"]["video_url"], raw)
+                    # 発話の時間方向ノイズ除去(H3_SPEECH_DENOISE)は chunk_body の video_vf でバックエンドの書き出しに
+                    # まとめた(受け取り後の再符号化 0.16s を省く、15.42)。_denoise_clip は旧方式として残す。
                     output = folder / f"chunk-{chunk.index:03}.mp4"
                     if needs_mux:
                         # Speech longer than the longest H3 clip: restore the full TTS audio
@@ -1252,7 +1269,8 @@ class Orchestrator:
                             session.video_instruction, turn_video_instruction),
                         width=chunk_w, height=chunk_h, seconds=clip_seconds, seed=seed, steps=steps,
                         first_frame_id=first_frame_id if (first_video_of_turn or pin_all) else None,
-                        last_frame_id=last_frame_id if (chunk.turn_final or pin_all) else None)
+                        last_frame_id=last_frame_id if (chunk.turn_final or pin_all) else None,
+                        video_vf=self.settings.h3_speech_denoise or None)
                     chunk.pinned_end = "last_frame_index" in body["extra"]
                     # Returns once the backend really started this job (投入規律, プラン §4-1).
                     job_id = await gateway.submit(body)
@@ -1642,6 +1660,54 @@ class Orchestrator:
         _, stderr = await process.communicate()
         if process.returncode or not target.is_file() or target.stat().st_size == 0:
             raise RuntimeError(f"待機動画の連結に失敗しました: {stderr.decode()[-500:]}")
+
+    @staticmethod
+    async def _denoise_clip(video: Path, vf: str) -> None:
+        """発話チャンクに時間方向のノイズ除去(H3_SPEECH_DENOISE、例 hqdn3d=0:0:4:4)を掛けて置き換える。音声はそのまま。
+        バックエンドの PyAV は hqdn3d を持たない(GPL フィルタ)ので、r-n-v 側で ffmpeg を通す(15.33)。"""
+        started = time()
+        tmp = video.with_name(video.stem + "-dn.mp4")
+        process = await asyncio.create_subprocess_exec(
+            "ffmpeg", "-y", "-v", "error", "-i", str(video), "-vf", f"{vf},format=yuv420p",
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", "16", "-c:a", "copy",
+            "-movflags", "+faststart", str(tmp), stderr=asyncio.subprocess.PIPE,
+        )
+        _, stderr = await process.communicate()
+        if process.returncode or not tmp.is_file() or tmp.stat().st_size == 0:
+            logger.warning("speech denoise failed (kept the original): %s", stderr.decode()[-300:])
+            tmp.unlink(missing_ok=True)
+            return
+        tmp.replace(video)
+        logger.info("speech denoise %s: %.2fs", video.name, time() - started)
+
+    @staticmethod
+    async def _denoise_loop(video: Path, vf: str) -> None:
+        """ループ動画に時間方向のノイズ除去(例 hqdn3d=0:0:8:8)を掛けて置き換える(H3_IDLE_DENOISE、15.32)。
+
+        そのまま掛けるとループ先頭がフィルタの履歴なしになり継ぎ目が 1dB 落ちるので、2 周つないで掛けて
+        2 周目だけを切り出す(継ぎ目 35 → 37dB)。
+        """
+        probe = await asyncio.create_subprocess_exec(
+            "ffprobe", "-v", "error", "-count_frames", "-select_streams", "v",
+            "-show_entries", "stream=nb_read_frames", "-of", "csv=p=0", str(video),
+            stdout=asyncio.subprocess.PIPE)
+        out, _ = await probe.communicate()
+        frames = int(out.decode().strip() or 0)
+        if frames <= 0:
+            return
+        tmp = video.with_name(video.stem + "-dn.mp4")
+        process = await asyncio.create_subprocess_exec(
+            "ffmpeg", "-y", "-v", "error", "-stream_loop", "1", "-i", str(video),
+            "-vf", f"{vf},trim=start_frame={frames}:end_frame={2 * frames},setpts=PTS-STARTPTS,format=yuv420p",
+            "-an", "-c:v", "libx264", "-preset", "veryfast", "-crf", "18",
+            "-movflags", "+faststart", str(tmp), stderr=asyncio.subprocess.PIPE,
+        )
+        _, stderr = await process.communicate()
+        if process.returncode or not tmp.is_file() or tmp.stat().st_size == 0:
+            logger.warning("idle denoise failed (kept the original): %s", stderr.decode()[-300:])
+            tmp.unlink(missing_ok=True)
+            return
+        tmp.replace(video)
 
     @staticmethod
     async def _make_seamless_loop(video: Path, target: Path,

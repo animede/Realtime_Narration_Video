@@ -557,7 +557,8 @@ class H3GatewayClient(GatewayClient):
 
     def chunk_body(self, *, anchor_id: str, audio_id: str, prompt: str, width: int,
                    height: int, seconds: float, seed: int, steps: int = H3_STEPS,
-                   first_frame_id: str | None = None, last_frame_id: str | None = None) -> dict:
+                   first_frame_id: str | None = None, last_frame_id: str | None = None,
+                   video_vf: str | None = None) -> dict:
         """Speaking chunk: ref2va, references = [anchor image, chunk wav] in this order.
 
         first_frame_id / last_frame_id: 先頭 / 末尾コマをこの画像に固定する(gateway の extra.first_frame_index /
@@ -572,6 +573,9 @@ class H3GatewayClient(GatewayClient):
             "asset_ids": [anchor_id, audio_id],
             "auto_load": False,
         }
+        if video_vf:
+            # 書き出し時の映像フィルタ(バックエンドが x264 と 1 回の符号化で掛ける、2026-12-07)。
+            body["extra"]["video_vf"] = video_vf
         return self._add_frame_pins(body, first_frame_id, last_frame_id, first_index=2)
 
     @staticmethod
@@ -611,7 +615,8 @@ class H3GatewayClient(GatewayClient):
         }
 
     def silent_idle_body(self, *, anchor_id: str, width: int, height: int, seed: int,
-                         seconds: float = H3_IDLE_SECONDS) -> dict:
+                         seconds: float = H3_IDLE_SECONDS, audio_id: str | None = None,
+                         first_frame_id: str | None = None, last_frame_id: str | None = None) -> dict:
         """無音 ref2va 待機クリップ(h3_idle_mode="silent_ref2va")。
 
         音声参照なし(references = 画像1枚)+ `seconds` 指定 + mute。fl2va と違い
@@ -619,7 +624,7 @@ class H3GatewayClient(GatewayClient):
         ので ref2va-only 構成でも待機が作れる。発話チャンクと同じ参照画像を使う
         (speech⇄idle の構図連続性は fl2va より良い、2026-10-08 実測)。
         """
-        return {
+        body = {
             "backend": "h3", "mode": "ref2v",
             "params": {"prompt": H3_SILENT_IDLE_PROMPT, "width": width, "height": height,
                        "seconds": seconds, "steps": H3_STEPS, "seed": seed},
@@ -628,6 +633,12 @@ class H3GatewayClient(GatewayClient):
             "asset_ids": [anchor_id],
             "auto_load": False,
         }
+        # 2026-12-07(H3_IDLE_PIN): 無音 wav を vocal_lock で固定して口を閉じさせ、先頭・末尾コマを待機の端点画像に
+        # 固定してループを閉じる(development-notes 15.31)。
+        if audio_id is not None:
+            body["asset_ids"].append(audio_id)
+            body["extra"]["vocal_lock"] = True
+        return self._add_frame_pins(body, first_frame_id, last_frame_id, first_index=len(body["asset_ids"]))
 
     # -- backend lifecycle -----------------------------------------------------
 

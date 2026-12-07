@@ -58,8 +58,15 @@ class Settings:
     # 同じくターン最後の発話チャンクの末尾コマを待機ループの端点画像に固定する(発話→待機の継ぎ目対策、
     # development-notes 15.30)。チャンクの turn_final は通常生成前に確定する(間に合わなければ固定なし)。
     h3_last_frame_pin: bool = os.getenv("H3_LAST_FRAME_PIN", "0") == "1"
+    # 同じく無音 ref2va 待機(h3_idle_mode=silent_ref2va)を先頭・末尾固定でループ化する(15.31)。待機と発話の質感を揃え、
+    # base transformer を不要にする。ターンの先頭・末尾固定もこの待機の端点画像に合わせる。
+    h3_idle_pin: bool = os.getenv("H3_IDLE_PIN", "0") == "1"
     # 全発話チャンクの先頭・末尾を待機の端点画像に固定し、チャンク間の表情・姿勢の飛びを消す(15.35)。文ごとに中立へ戻る。
     h3_pin_all_chunks: bool = os.getenv("H3_PIN_ALL_CHUNKS", "0") == "1"
+    # 固定付き ref2va 待機に掛ける時間方向のノイズ除去(ffmpeg の -vf。例 "hqdn3d=0:0:8:8"、空で無効)。15.32。
+    h3_idle_denoise: str = os.getenv("H3_IDLE_DENOISE", "").strip()
+    # 発話チャンクに掛ける弱い時間方向のノイズ除去(例 "hqdn3d=0:0:4:4"、空で無効)。待機の NR との質感差を詰める。15.33。
+    h3_speech_denoise: str = os.getenv("H3_SPEECH_DENOISE", "").strip()
     h3_target_chunk_seconds: float = float(os.getenv("H3_TARGET_CHUNK_SECONDS", "5.8"))
 
 
