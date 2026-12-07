@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import shutil
 import subprocess
 from pathlib import Path
@@ -41,6 +42,16 @@ SYSTEM_PROMPT_EN = (
 SYSTEM_PROMPT_AUTO = (
     "You are a helpful voice assistant. Reply in the same language as the user's latest message, using natural, "
     "concise spoken language. Avoid Markdown, list markers, and reading URLs aloud. Keep each sentence short."
+)
+
+# 2026-12-06: 4 step 用 turbo LoRA はプロンプトへの追従が強く、旧既定の「a calm, clean studio background」で背景が
+# 無地に変わり服装まで消える seed があった。背景・照明・服装を参照どおりに保つ指示と構図指定に替える
+# (development-notes 15.20)。H3_PROMPT_KEEP_REFERENCE=0 で旧来の文面に戻す。
+H3_PROMPT_KEEP_REFERENCE_ENABLED = os.getenv("H3_PROMPT_KEEP_REFERENCE", "1") == "1"
+H3_PROMPT_KEEP_REFERENCE = (
+    "Keep the exact background, lighting and clothing of the reference image. Medium shot framed exactly like the "
+    "reference image: head, shoulders and chest visible, same camera distance as the reference, the camera does not "
+    "zoom in or push in."
 )
 
 ACTION_DIRECTIONS = {
@@ -359,9 +370,22 @@ class Orchestrator:
         return crop_to_aspect(character, target, width, height)
 
     def _h3_anchor(self, session: NarrationSession, character: Path, folder: Path) -> Path:
-        """The one reference image reused by every chunk (cache-hit condition)."""
+        """The one reference image reused by every chunk (cache-hit condition).
+
+        ref2va は参照の縦横比のまま構図を再現し、キャンバスの方が縦長だと上下を描き足して顔が小さくなる
+        (2026-12-07 実測: 0.762 の参照を 352x640 へ → 顔の高さ比 0.30-0.42、キャンバス比へ切り出すと 0.43 で
+        待機と一致。development-notes 15.26)。プリセット復元やプロファイル変更で別キャンバス用の
+        character-neutral.png が残っていたら、キャンバス比で作り直す。
+        """
         anchor = folder / "character-neutral.png"
-        if not anchor.is_file():
+        if anchor.is_file():
+            width, height = h3_profile_size(session.video_profile)
+            aw, ah = image_size(anchor)
+            if abs(aw / ah - width / height) > 0.01:
+                logger.info("H3 anchor %dx%d does not match canvas %dx%d -- re-cropping from %s",
+                            aw, ah, width, height, character.name)
+                self._write_h3_anchor(session, character, anchor)
+        else:
             self._write_h3_anchor(session, character, anchor)
         return anchor
 
@@ -380,13 +404,64 @@ class Orchestrator:
         level = getattr(session, "h3_anchor_soften", "none")
         params = self._H3_SOFTEN_PARAMS.get(level)
         if params is None:
-            return source
+            return self._margin_h3_reference(source, folder, session)
         target = folder / f"{source.stem}-soft-{level}.png"
         if not (target.is_file() and target.stat().st_mtime >= source.stat().st_mtime):
             import cv2
 
             image = cv2.imread(str(source))
             cv2.imwrite(str(target), cv2.bilateralFilter(image, *params))
+        return self._margin_h3_reference(target, folder, session)
+
+    def _margin_h3_reference(self, source: Path, folder: Path, session: NarrationSession | None = None) -> Path:
+        """ref2va 参照の周囲に余白を足した派生ファイルを返す(H3_REFERENCE_MARGIN、1.0 で無効)。
+
+        4 step 用 turbo LoRA は顔へ寄る傾向がある。参照の人物を縮めて周囲を「端の画素を外へ引き伸ばして
+        ぼかした背景」で埋めると、寄った結果が元の構図に近づく(2026-12-06、人物 85% で顔の高さ比
+        0.34-0.41 → 0.30-0.39、development-notes 15.20)。拡大した背景で埋めると上部に頭の影が出るので
+        端の複製を使い、境目はなだらかに合成する。待機(fl2va)の端点には使わない(枠がそのまま映るため)。
+        """
+        zoom = float(getattr(session, "h3_reference_zoom", 1.0) or 1.0)
+        zoom_y = float(getattr(session, "h3_reference_zoom_y", 0.45))
+        if abs(zoom - 1.0) < 1e-3:
+            zoom = float(self.settings.h3_reference_margin)  # 旧来の環境変数(1.0 = 補正なし)
+        if zoom > 1.0 + 1e-3:
+            # 顔寄りの切り出し(発話の構図を待機の構図へ寄せる)。窓の上下位置は zoom_y。
+            target = folder / f"{source.stem}-zoom{int(round(zoom * 100))}y{int(round(zoom_y * 100))}.png"
+            if target.is_file() and target.stat().st_mtime >= source.stat().st_mtime:
+                return target
+            import cv2
+
+            image = cv2.imread(str(source))
+            height, width = image.shape[:2]
+            crop_w, crop_h = int(round(width / zoom)), int(round(height / zoom))
+            x0 = (width - crop_w) // 2
+            y0 = int(round((height - crop_h) * min(max(zoom_y, 0.0), 1.0)))
+            cropped = image[y0:y0 + crop_h, x0:x0 + crop_w]
+            cv2.imwrite(str(target), cv2.resize(cropped, (width, height), interpolation=cv2.INTER_LANCZOS4))
+            return target
+        scale = zoom
+        if not 0.5 <= scale < 1.0:
+            return source
+        target = folder / f"{source.stem}-margin{int(round(scale * 100))}.png"
+        if target.is_file() and target.stat().st_mtime >= source.stat().st_mtime:
+            return target
+        import cv2
+        import numpy as np
+
+        image = cv2.imread(str(source))
+        height, width = image.shape[:2]
+        canvas_w, canvas_h = int(round(width / scale)), int(round(height / scale))
+        pad_x, pad_y = (canvas_w - width) // 2, (canvas_h - height) // 2
+        padded = cv2.copyMakeBorder(image, pad_y, canvas_h - height - pad_y, pad_x,
+                                    canvas_w - width - pad_x, cv2.BORDER_REPLICATE).astype(np.float32)
+        blurred = cv2.GaussianBlur(padded, (0, 0), sigmaX=width * 0.03)
+        feather = max(1, int(width * 0.08))
+        mask = np.zeros((canvas_h, canvas_w), np.float32)
+        mask[pad_y + feather:pad_y + height - feather, pad_x + feather:pad_x + width - feather] = 1.0
+        mask = cv2.GaussianBlur(mask, (0, 0), sigmaX=feather / 2)[..., None]
+        merged = np.clip(padded * mask + blurred * (1.0 - mask), 0, 255).astype(np.uint8)
+        cv2.imwrite(str(target), cv2.resize(merged, (width, height), interpolation=cv2.INTER_AREA))
         return target
 
     async def _build_idle_loop_h3(self, session: NarrationSession, gateway: GatewayClient,
@@ -642,7 +717,8 @@ class Orchestrator:
                    video_instruction: str = "", turn_video_instruction: str = "") -> str:
         """ref2va prompt. The speech is frozen from the wav (vocal_lock), so the prompt only
         directs framing, motion and who is speaking; the line is quoted as a hint."""
-        setting = concept.strip() or "a calm, clean studio background"
+        keep = H3_PROMPT_KEEP_REFERENCE_ENABLED
+        setting = concept.strip() or ("" if keep else "a calm, clean studio background")
         spoken_text = " ".join(text.split())[:300]
         action_direction = ACTION_DIRECTIONS.get(action_level, ACTION_DIRECTIONS["low"])
         standing = " ".join(video_instruction.split())[:1000]
@@ -652,7 +728,8 @@ class Orchestrator:
             "or three-quarter view. The lips, teeth, and jaw move in sync with the supplied "
             "speech audio and rest closed in silence. Preserve the exact identity and "
             f"appearance of the reference. {action_direction} Stable camera. "
-            f"Scene direction: {setting}."
+            + (f"Scene direction: {setting}. " if setting else "")
+            + (H3_PROMPT_KEEP_REFERENCE if keep else "")
         ]
         if standing:
             parts.append(f"Standing direction: {standing}.")
@@ -1146,7 +1223,8 @@ class Orchestrator:
                     body = gateway.chunk_body(
                         anchor_id=reference_id, audio_id=audio_id,
                         prompt=self._prompt_h3(
-                            chunk.text, session.concept, session.action_level,
+                            chunk.text if self.settings.h3_prompt_spoken_text else "",
+                            session.concept, session.action_level,
                             session.video_instruction, turn_video_instruction),
                         width=chunk_w, height=chunk_h, seconds=clip_seconds, seed=seed, steps=steps)
                     # Returns once the backend really started this job (投入規律, プラン §4-1).

@@ -44,6 +44,14 @@ class Settings:
     h3_first_chunk_seconds: float = float(os.getenv("H3_FIRST_CHUNK_SECONDS", "2.33"))
     # 初回チャンクを1ランク下の解像度で生成(LTX の startup プロファイル相当)。
     h3_startup_lowres: bool = os.getenv("H3_STARTUP_LOWRES", "1") == "1"
+    # 2026-12-06: ref2va プロンプト末尾の「She says: <d>発話テキスト</d>」を付けるか。口の動きは
+    # vocal_lock の音声潜在から決まり、文の有無で変わらないことを同 seed A/B で確認済み
+    # (development-notes 15.13)。0 にするとターン内でプロンプトが同一になり、backend 側の
+    # prompt_embeds キャッシュ(H3_PROMPT_EMBEDS_CACHE)で 2 本目以降の TE 約 1 秒が消える。
+    h3_prompt_spoken_text: bool = os.getenv("H3_PROMPT_SPOKEN_TEXT", "1") == "1"
+    # 2026-12-06: ref2va 参照の人物をこの比率に縮めて周囲を余白で埋める(1.0 で無効)。4 step 用 turbo LoRA の
+    # 顔へ寄る傾向を打ち消す(development-notes 15.20)。8 step 用 LoRA の運用では 1.0 のままでよい。
+    h3_reference_margin: float = float(os.getenv("H3_REFERENCE_MARGIN", "1.0"))
     h3_target_chunk_seconds: float = float(os.getenv("H3_TARGET_CHUNK_SECONDS", "5.8"))
 
 

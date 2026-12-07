@@ -68,6 +68,13 @@ class NarrationSession(BaseModel):
     # 照明)を忠実に再現するため、テカリは参照側のエッジ保存ソフト化で抑える
     # (2026-10-08 A/B: lapvar 91 -> 78(weak)-> 61(medium)。プロンプトでは動かない)。
     h3_anchor_soften: str = "none"
+    # 2026-12-06: ref2va 参照の構図補正(キャラクターごとに保存)。zoom > 1 で参照を顔寄りに切り出し、
+    # < 1 で余白を足す(1.0 = 補正なし)。zoom_y は切り出し窓の上下位置(0 = 上端、1 = 下端)。
+    # 待機(ループ合成)は登録画像の構図そのもの、発話は H3 が構図を作り直すので、ずれる分をここで寄せる。
+    # 「H3ゆずき」の実測: 補正なしで発話の顔の高さ比 0.34(待機 0.43)→ zoom 1.3 / zoom_y 0.45 で 0.43、
+    # 顔の上下位置も待機と一致(development-notes 15.21)。
+    h3_reference_zoom: float = 1.0
+    h3_reference_zoom_y: float = 0.45
     # H3 待機クリップの生成方式。"fl2va"(既定、first=last アンカーの完全ループ)/
     # "silent_ref2va"(無音 ref2va。base transformer 不要 = ref2va-only プリセット
     # (24GB 単騎等)向け。完全ループしないのでプール切替はハードカット)。

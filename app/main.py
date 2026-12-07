@@ -240,6 +240,8 @@ class SessionSettingsUpdate(BaseModel):
     # 変えられるようライブ設定化。プールの実体は次の補充/剪定から新しい本数に追従する。
     idle_pool_size: int | None = None
     h3_anchor_soften: str | None = None
+    h3_reference_zoom: float | None = None
+    h3_reference_zoom_y: float | None = None
     # H3 待機の生成方式(fl2va / silent_ref2va)。切替は次の補充クリップから効く
     # (既存プールはそのまま。すぐ入れ替えたい場合は待機の再生成を使う)。
     h3_idle_mode: str | None = None
@@ -270,6 +272,10 @@ async def update_session_settings(session_id: str, request: SessionSettingsUpdat
         raise HTTPException(400, "seedは0～2147483647で指定してください")
     if "h3_anchor_soften" in values and values["h3_anchor_soften"] not in {"none", "weak", "medium"}:
         raise HTTPException(400, "発話参照のソフト化は none/weak/medium から選んでください")
+    if "h3_reference_zoom" in values and not 0.6 <= values["h3_reference_zoom"] <= 1.8:
+        raise HTTPException(400, "参照の構図補正(zoom)は 0.6〜1.8 で指定してください")
+    if "h3_reference_zoom_y" in values and not 0.0 <= values["h3_reference_zoom_y"] <= 1.0:
+        raise HTTPException(400, "参照の切り出し位置(zoom_y)は 0〜1 で指定してください")
     if "h3_idle_mode" in values and values["h3_idle_mode"] not in {"fl2va", "silent_ref2va"}:
         raise HTTPException(400, "待機の生成方式は fl2va / silent_ref2va から選んでください")
     if "idle_pool_size" in values and not 3 <= values["idle_pool_size"] <= 7:
@@ -408,7 +414,7 @@ async def get_session(session_id: str):
 PRESET_SETTINGS_KEYS = [
     "video_engine", "concept", "video_instruction", "action_level", "voice_id", "video_profile",
     "character_mode", "lip_sync_mode", "idle_motion_profile", "idle_liveliness",
-    "idle_pool_size", "h3_anchor_soften", "h3_idle_mode", "turn_anchor_mode", "turn_end_mode", "camera_lock_enabled",
+    "idle_pool_size", "h3_anchor_soften", "h3_reference_zoom", "h3_reference_zoom_y", "h3_idle_mode", "turn_anchor_mode", "turn_end_mode", "camera_lock_enabled",
     "video_seed", "video_steps", "modality_scale_enabled",
     "ui_language", "conversation_language", "target_chunk_seconds",
     "startup_buffer_chunks",
