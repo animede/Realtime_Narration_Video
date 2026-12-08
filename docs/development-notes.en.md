@@ -1272,6 +1272,101 @@ GPU1 unused. Relative to 15.17's single-GPU 320×576 (cadence 7.01 s).
 - Result (alternating, 6.0s, 3 steps, 3 seeds + 1 repeat): denoise 2.97-3.03 -> **2.83-2.85s (-0.17s, -5.6%)**, per clip 4.49-4.53 -> 4.33-4.40s.
   **Output is bit-identical** (PSNR inf for all 3 seeds).
 
+### 15.47 Long edge 768, W4A8 timings, and room for a 24GB class (2026-12-07, RTX PRO 6000)
+
+- Setup: 32GB setup (`realtime-ref2va-lx4-32gb`, 30GB cap, C uncapped), first/last pins, NR, 3 steps; three 6s clips and back-to-back 7.29s
+  clips (two in flight, 8 clips). Material `dev_notes/bench-768-w4a8-20261207/`.
+
+| setup | one 6s clip (denoise / decode) | back-to-back 7.29s | peak |
+|---|---|---|---|
+| 352x640 NVFP4 (production, as of 15.46) | 4.3-4.4s (2.84 / 0.6) | about 4.2s (0.58x) | 26.5GB |
+| A 416x768 NVFP4 | 6.1-6.4s (4.05-4.39 / 0.89) | 6.68s (**0.92x**) | 29.5GB |
+| B 352x640 W4A8 | 4.8s (3.19-3.26 / 0.63) | 4.67s (0.64x) | 26.9GB |
+| C 352x640 W4A8 + Sol ref engine (non-Blackwell-like) | 5.4s (3.2 / 1.25) | 5.27s (0.72x) | 31.9GB (OOM at the 30GB cap) |
+| D 416x768 W4A8 | 6.6-6.8s (4.44-4.68 / 0.89) | 6.81s (0.93x) | 29.5GB |
+
+- Reading: long edge 768 is real time on the PRO 6000 with only 8% headroom (tight on a 5090). W4A8 is +13% denoise vs NVFP4 at 352x640 and
+  within 2% at 416x768. The non-Blackwell-like setup (W4A8 + Sol ref engine) gives 0.72x at 352x640 but the resident fp32 Sol model does not fit 32GB.
+- 24GB breakdown (352x640, from the 32GB startup log): Sol engine 7.8GB (fixed length 52) / TE residue 0.9GB / reference cache + VAE encoder 0.8GB /
+  transformer (NVFP4) 12.8GB / activations etc. +3.7-4.1GB -> peak 26.1-26.5GB; total GPU usage is another +3.3GB (CUDA context, reserve, display).
+  A 24GB class needs a torch peak of about 20-20.5GB (5.5-6GB less).
+- Individual effects (5s clips, uncapped): Sol fixed length 52 -> 37 (clips up to 5.2s) **-1.3GB**, decode 0.6 -> 0.44s. H3_LEAN_BLOCK=4096 had
+  no effect (on the prequantized-cache load path the enable code is never reached; still untested).
+- Candidates (estimates): Sol ref engine with the model moved to the GPU only for decode (resident -6.5-7.8GB, decode +0.6-0.8s) / streaming part of
+  the transformer blocks from the host (-several GB, PCIe transfer) / chunked activations (enable LEAN_BLOCK on the prequantized path, -1-2GB) /
+  TE off the GPU (-0.9GB) / 320x576 (about -1.5GB). The Sol ref engine with per-decode transfer alone should land near a 19-20GB peak.
+
+### 15.48 24GB class: Sol ref engine + on-demand transfer + transformer park during decode (2026-12-07, 22GB cap)
+
+- Implementation (diffusers-movie-server, uncommitted): with `H3_SOL_ENGINE=ref` + `H3_SOL_REF_OFFLOAD=1` the Sol model sits in pinned host memory
+  and is transferred asynchronously only for decode (restored by swapping references back). `H3_SOL_REF_BF16=1` keeps attention / FF weights in
+  bf16 (6.47 -> 3.25GB; input embedding, output projection and norms run in fp32 with autocast off, so they stay fp32). `H3_SOL_DECODE_PARK=1`
+  parks transformer_ref to pinned memory during decode (no decode/denoise overlap). Gateway preset `realtime-ref2va-lx4-24gb`.
+- Path: ref engine + fp32 on-demand transfer hit the cap (20.49GiB) mid-transfer; bf16 got the transfer through but OOMed on decode
+  workspace (no room with the transformer resident); parking the transformer during decode passed.
+- Result (352x640, NVFP4, 22GB cap): **peak 18.66-18.9GB, max total GPU 22.3GiB** (0.3GiB display included), no OOM. One 6s clip 5.57s
+  (denoise 2.81-2.84, decode 1.61-1.66, write 0.45); back-to-back 7.29s clips 6.18s (**0.85x**). Decode 1.66s = park 0.06 / transfer 0.08 /
+  decode 1.17-1.21 / restore 0.35s.
+- Picture: same seed vs production (fast engine) PSNR 45.2dB, same shimmer (eyes 2.24 vs 2.23).
+- Position: fits a 24GiB card with about 1.7GiB to spare. Speeds are PRO 6000 figures; 24GB-class GPUs (4090 / PRO 4000, ...) have less than
+  half the compute, so real time is unlikely there.
+
+### 15.49 One step down to 320x576 on the 24GB-class setup (2026-12-07, 22GB cap)
+
+- Same setup as 15.48 (Sol ref engine + bf16 model on-demand transfer + transformer park during decode, NVFP4) at 320x576.
+
+| resolution | one 6s clip (denoise / decode) | back-to-back 7.29s | peak (torch) | max total GPU |
+|---|---|---|---|---|
+| 352x640 | 5.57s (2.81-2.84 / 1.61-1.66) | 6.18s (0.85x) | 18.66-18.9GB | 22.3GiB |
+| 320x576 | 4.77-4.82s (2.29-2.31 / 1.46-1.53) | 5.34s (**0.73x**) | 18.31-18.51GB | 21.9GiB |
+
+- Reading: -14% time (denoise -19%; the Sol ref decode itself 1.17 -> 1.00s). The torch peak only drops 0.4GB (mostly the resolution-independent
+  12.8GB transformer and residents). Max total GPU is also about the same (22.3 -> 21.9GiB).
+- Correction (checked on the timeline): the max total GPU usage occurs during generation (21.2-22.4GiB), not at the startup TE load
+  (19.0-20.4GiB). On top of 17.2GiB allocated by torch sit the PyTorch reserve (the 22GB cap = 20.49GiB limits the reserve; parking and
+  restoring the transformer during decode leaves reserved-but-free space) and non-PyTorch memory (CUDA context, cuBLAS workspace, kernels,
+  display; about 1.9GiB). Lowering the TE load peak would not change the max; headroom comes from a lower cap and empty_cache after park/restore.
+- Note: the first samples of the GPU trace held the previous production backend (29.8GiB) and were excluded.
+
+### 15.50 The 24GB-class setup at a 20GB cap (2026-12-07)
+
+- 15.48 setup with the cap lowered 22 -> 20GB. 352x640: one 6s clip 5.52-5.62s, back-to-back 7.29s 6.18s (0.85x), peak 18.66-18.9GB.
+  320x576: 4.87-4.9s, 5.38s (0.74x), 18.31-18.51GB. **No OOM, same speed as at 22GB.**
+- Max total GPU usage stays 22.3 / 22.0GiB. Sampling the PyTorch reserve and nvidia-smi together during generation: reserve peaks at 19.52GB
+  (18.2GiB, inside the 18.63GiB cap) while **about 3.2GiB stays outside PyTorch** (0.3GiB display included). Right after startup only 0.6GiB
+  (CUDA context) is outside, so roughly 2.4GiB belongs to libraries used during generation (cuBLAS / cuDNN workspaces, torch.compile / Triton,
+  CUTLASS, SageAttention kernels). CUDA lazy module loading is already the default.
+- Position: on a 24GiB card without a display, about 21.5GiB max leaves about 2.5GiB. Going further needs a breakdown of that ~2.4GiB outside PyTorch.
+
+### 15.51 What the ~2.4GiB outside PyTorch really is (2026-12-07)
+
+- Added `H3_MEM_PROBE=1` to the backend (adds "device used - PyTorch reserve" to gpu_mem_gb and the [TL] marks). About 2.9GiB was already
+  there right after startup; generation added only about 0.3GiB.
+- Initializing libraries one by one in a separate process: CUDA context 0.64GiB, cuBLAS +0.03, comfy-kitchen +0.03, an extra CUDA stream +0.07,
+  cuDNN / SDPA / sageattention / bitsandbytes / torch.compile about 0 -> 0.72GiB total. Walking the backend's own startup (VAE and TE load) gives 0.71GiB.
+- The backend alone during generation (per-process nvidia-smi): process 19,376MiB vs PyTorch reserve 18,597MiB -> **0.78GiB outside PyTorch**.
+- The rest is on GPU0 itself: of 11,113MiB used, about **2,057MiB belongs to no process (backend 8,722 + Claude app 186 + Chrome 148 aside) =
+  the display (desktop compositing / framebuffers; GPU0 drives the display)**, plus 674MiB driver reserve.
+- Correction: the "22.3GiB max total GPU" in 15.48-15.50 includes about 2.4GiB of display. The 24GB-class backend alone peaks at about 19GiB
+  (18.2GiB reserve + 0.78GiB), leaving about 4.5GiB on a display-less 24GB card (24,467MiB total, 482MiB reserved).
+
+### 15.52 The 24GB-class setup on a real RTX PRO 4000 Blackwell (GPU1, 24GB) (2026-12-07)
+
+- GPU1: RTX PRO 4000 Blackwell 24GB (24,467MiB total, 482MiB reserved), 145W, PCIe Gen4 x4, no display. llama-server and AivisSpeech stopped for the run.
+- The startup VRAM guard (H3_KEEP_REF2VA) used stale sizes (TE 17.5 + pruned bf16 21.6 + activations 6.4 = 45.5GB) and stopped the backend
+  on 24GB. Now it uses TE ~1GB under TE_STREAM and ~13GB for a ck-quantized transformer_ref (1 + 13 + 6.4 = 20.4GB).
+- Result (15.48 setup, no cap):
+
+| resolution | one 6s clip (denoise / decode) | back-to-back 7.29s | peak (torch) | max GPU1 used |
+|---|---|---|---|---|
+| 352x640 | 17.1s (9.1 / 6.0) | 19.07s (**2.62x**) | 18.66-18.9GB | 23,397MiB |
+| 320x576 | 14.9-15.0s (7.6 / 5.6) | 16.40s (**2.25x**) | 18.31-18.51GB | 23,981MiB |
+
+- Decode 6.0s (352x640): park 0.06 / Sol model transfer 0.18 / decode 4.0 / **transformer restore 2.0s** (12.8GB over x4). 1.8GHz, 131W under load.
+  Denoise is 3.2x the PRO 6000.
+- Reading: it fits 24GB with no OOM (without a cap PyTorch holds reserve and reaches 23.4-24.0GiB, so use a 20-21GB cap in practice). Speed is
+  2.25-2.6x real time; real-time conversation is out of reach at this class (145W). Real time on 24GB would need 4090-class compute (W4A8, no NVFP4).
+
 Credits: LightVAE (ModelTC / lightx2v), Sol-H3-VAE (NVIDIA), X2 Detail VAE (speach1sdef178),
 X2-Stream / LBH / AudioFirst (Kamimoto, sepiablue-ai), Context-Chain (javawock7618), Turbo-Fusion (lightx2v),
 Pika H3 Flex / Flex Turbo LoRA (Pika Labs; the Turbo LoRA fusion by akhaliq).
