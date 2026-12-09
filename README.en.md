@@ -70,6 +70,8 @@ The video was compressed for GitHub and therefore looks slightly worse than the 
 
 On a single GPU, generation can occasionally be slower than playback. When the buffer is exhausted, the application retains the current clip until the next one is ready; this is therefore a near-real-time system rather than a hard real-time guarantee.
 
+**Step counting (MiniMax-H3)**: `num_inference_steps=N` performs N−1 model evaluations (development notes 15.20). r-n-v's 3 steps = 2 evaluations is a deliberate real-time choice. Measurements sweeping the step count across configurations, and each app's chosen value, are in diffusers-movie-server `docs/h3-preset-guide-20261209.md` §5.
+
 ## Indicative Hardware Configurations
 
 | GPU configuration | Assessment |

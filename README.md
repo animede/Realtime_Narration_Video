@@ -90,6 +90,8 @@ https://github.com/user-attachments/assets/e15ecb4d-5237-447e-abc9-7a64e3fea5d9
 
 H3は24fps固定・H3専用解像度のみ。リップシンクは音声（vocal_lock）に直接追従し、原音はH3側でmux済みのためr-n-vでの差し替えは行いません。プリセット（キャラ保存）はエンジン別に保存・一覧されます。
 
+**step 数の数え方**: H3 の `num_inference_steps=N` はモデル評価 N−1 回(開発ノート 15.20)。r-n-v の 3 step = 評価 2 回は実時間のための意図した値。各構成で step 数を振った実測と各アプリの採用値は diffusers-movie-server の `docs/h3-preset-guide-20261209.md` §5。
+
 ## 動作環境の目安
 
 | GPU構成 | 判定 |
