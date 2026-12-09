@@ -1341,6 +1341,27 @@ GPU1 は使わない前提。15.17 の単機 320×576(cadence 7.01s)に対して
 - 読み: 24GB に収まり OOM なし(ただし上限なしでは PyTorch が予約を抱え 23.4〜24.0GiB とぎりぎり。実運用では上限 20〜21GB を掛ける)。
   速度は実時間の 2.25〜2.6 倍で、この級(145W)では実時間会話は無理。24GB 級で実時間を狙うなら 4090 級の演算性能が要る(NVFP4 は使えず W4A8)。
 
+### 15.53 fl2va / t2va への展開プローブ(2026-12-08、RTX PRO 6000・352×640・5.0s=124 コマ・seed 3 本)
+
+- 追加(diffusers-movie-server、未コミット): `H3_SOL_BASE_DECODE=1`(t2va / fl2va のデコードも Sol-H3-VAE)、`H3_BLOCK_COMPILE_BASE=1`
+  (base のブロック compile。**今回は効いていない**: base の LoRA 適用は `_ensure_transformer` 側で、compile の呼び出しは遅延適用の経路にしか
+  無い。要修正)。`H3_KEEP_TRANSFORMER` は TE_DEVICE / TE_PROJ 前提で使えず、`H3_BASE_PINNED=1`(pinned 復帰)で代用。
+- 素材 `dev_notes/base-fast-20261208/`。
+
+| 構成 | denoise | decode | 1 本 | 画 |
+|---|---|---|---|---|
+| F0 fl2va 今(W4A8、4 step、標準 VAE、base 再ロード) | 3.4s | 2.4s | 12.9s | — |
+| F1 fl2va 高速(Sol、3 step、pinned 復帰) | 2.25s | 0.58s | **8.9s** | F0 と同等(PSNR 38.7dB、目元ちらつき 0.31〜0.44 対 0.36〜0.44) |
+| T0 t2va 今(4 step、標準 VAE) | 3.1s | 2.4s | 10.3s | 暗いが破綻なし |
+| T1 t2va 3 step + Sol | 2.0s | 0.58s | 6.2s | **破綻**(暗く格子状、動き減・止まりかけ 4 → 14)。t2va 用 LoRA が無く fl2v 用の流用、かつ 3 step |
+| T2 t2va 4 step + Sol | 3.05s | 0.6s | **7.6s** | T0 と同等(PSNR 36.6dB、動き・止まりかけ同等) |
+
+- 1 本の残り(F1 8.9s − denoise 2.25 − decode 0.58 = 6.1s)は常駐の段取り: base の pinned 復帰 0.38 + 退避 0.24、VAE の GPU 出し入れ
+  2.0s × 2 回(fl2va はキーフレーム符号化でもう 1 回)、TE 0.4、書き出し 0.4。ref2va が KEEP_REF2VA_VAE / REF_PINNED で消したのと同じ
+  もの。base 専用の常駐(transformer と VAE を置いたまま)にすれば **fl2va 5 秒クリップ ≈ 4s、t2va ≈ 4s(4 step)** の見込み。
+- 読み: fl2va は 3 step + Sol でそのまま効く(待機の 13s → 8.9s、常駐化で 4s 級)。t2va は 3 step 不可(専用の 4 step LoRA が無い)で
+  4 step + Sol。汎用化の残件は base の compile を効かせること、base モードの常駐(KEEP_TRANSFORMER の前提緩和)、t2va 用 LoRA の有無。
+
 出典クレジット: LightVAE(ModelTC / lightx2v)、Sol-H3-VAE(NVIDIA)、X2 Detail VAE(speach1sdef178)、
 X2-Stream / LBH / AudioFirst(かみもと氏、sepiablue-ai)、Context-Chain(javawock7618)、
 Turbo-Fusion(lightx2v)、Pika H3 Flex / Flex Turbo LoRA(Pika Labs、Turbo LoRA は akhaliq 氏の融合)。

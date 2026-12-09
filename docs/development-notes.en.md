@@ -1367,6 +1367,28 @@ GPU1 unused. Relative to 15.17's single-GPU 320×576 (cadence 7.01 s).
 - Reading: it fits 24GB with no OOM (without a cap PyTorch holds reserve and reaches 23.4-24.0GiB, so use a 20-21GB cap in practice). Speed is
   2.25-2.6x real time; real-time conversation is out of reach at this class (145W). Real time on 24GB would need 4090-class compute (W4A8, no NVFP4).
 
+### 15.53 Probe: carrying the speed-ups to fl2va / t2va (2026-12-08, RTX PRO 6000, 352x640, 5.0s = 124 frames, 3 seeds)
+
+- Added (diffusers-movie-server, uncommitted): `H3_SOL_BASE_DECODE=1` (Sol-H3-VAE decode for t2va / fl2va), `H3_BLOCK_COMPILE_BASE=1`
+  (block compile for base; **did not take effect** here: the base LoRA is applied in `_ensure_transformer`, while the compile call sits only
+  on the lazy-apply path; to fix). `H3_KEEP_TRANSFORMER` needs TE_DEVICE / TE_PROJ, so `H3_BASE_PINNED=1` (pinned restore) stood in.
+- Material `dev_notes/base-fast-20261208/`.
+
+| setup | denoise | decode | per clip | picture |
+|---|---|---|---|---|
+| F0 fl2va now (W4A8, 4 steps, standard VAE, base reload) | 3.4s | 2.4s | 12.9s | - |
+| F1 fl2va fast (Sol, 3 steps, pinned restore) | 2.25s | 0.58s | **8.9s** | same as F0 (PSNR 38.7dB, eye shimmer 0.31-0.44 vs 0.36-0.44) |
+| T0 t2va now (4 steps, standard VAE) | 3.1s | 2.4s | 10.3s | dark but intact |
+| T1 t2va 3 steps + Sol | 2.0s | 0.58s | 6.2s | **broken** (dark, grid artifacts, less motion, stalls 4 -> 14). No t2va LoRA (fl2v one reused) and 3 steps |
+| T2 t2va 4 steps + Sol | 3.05s | 0.6s | **7.6s** | same as T0 (PSNR 36.6dB, motion and stalls alike) |
+
+- The rest of a clip (F1 8.9s - denoise 2.25 - decode 0.58 = 6.1s) is residency choreography: base pinned restore 0.38 + park 0.24, VAE
+  moves 2.0s x 2 (fl2va has one more for the keyframe encode), TE 0.4, write 0.4 -- the same things ref2va removed with KEEP_REF2VA_VAE /
+  REF_PINNED. A base-dedicated residency (transformer and VAE left in place) should give **about 4s per 5s clip for fl2va and t2va (4 steps)**.
+- Reading: fl2va takes 3 steps + Sol as is (idle 13s -> 8.9s, ~4s with residency). t2va cannot take 3 steps (no dedicated 4-step LoRA);
+  use 4 steps + Sol. Remaining for generalization: make base compile take effect, base-mode residency (relax KEEP_TRANSFORMER's
+  prerequisites), and whether a t2va LoRA exists.
+
 Credits: LightVAE (ModelTC / lightx2v), Sol-H3-VAE (NVIDIA), X2 Detail VAE (speach1sdef178),
 X2-Stream / LBH / AudioFirst (Kamimoto, sepiablue-ai), Context-Chain (javawock7618), Turbo-Fusion (lightx2v),
 Pika H3 Flex / Flex Turbo LoRA (Pika Labs; the Turbo LoRA fusion by akhaliq).
