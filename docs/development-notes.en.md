@@ -913,7 +913,7 @@ GPU1 unused. Relative to 15.17's single-GPU 320×576 (cadence 7.01 s).
 - Position: for PRO 5000 real time (2 evals) the 4-step LoRA at 2 evals; for PRO 6000, 3 evals. Open: taming the zoom
   (reference margin, LoRA strength, prompt) and checking mouth opening. r-n-v must change its default Scene direction
   to "keep the reference background and clothing".
-- Addendum (2026-12-09): re-evaluated the effect of the step-count semantics on other presets (96gb-int8 / 32GB tier / h3-fast-engine) by sweeping the step count. Time is proportional to the evaluation count; the image differs in crispness and amount of motion but not in composition, and the LoRA choice matters more (4-step v1.0 invents background outside the reference on 16:9). The backend response now carries `num_evals`; the rationale is consolidated in diffusers-movie-server `docs/h3-preset-guide-20261209.md` §5.
+- Addendum (2026-12-09): re-evaluated the effect of the step-count semantics on other presets (96gb-int8 / 32GB tier / h3-fast-server) by sweeping the step count. Time is proportional to the evaluation count; the image differs in crispness and amount of motion but not in composition, and the LoRA choice matters more (4-step v1.0 invents background outside the reference on 16:9). The backend response now carries `num_evals`; the rationale is consolidated in diffusers-movie-server `docs/h3-preset-guide-20261209.md` §5.
 
 ### 15.21 Matching idle and speech framing (2026-12-06)
 
